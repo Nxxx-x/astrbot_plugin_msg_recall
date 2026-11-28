@@ -16,12 +16,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
-import time
-from collections import OrderedDict, deque
-from datetime import datetime, timedelta, timezone
+from collections import OrderedDict
 from typing import Any
 
 import astrbot.api.message_components as Comp
@@ -39,7 +36,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.15.0"
+PLUGIN_VERSION = "1.16.0"
 
 
 MAX_KEYWORDS = 200
@@ -80,16 +77,6 @@ DEFAULT_ENABLED = {
     "qrcode": True,
     "emoji": True,
 }
-# 刷屏检测：同一成员 1 秒内发言达到 threshold 条就禁言 duration 秒。
-# threshold=0 视为关闭（滑块拖到最左边），与开关关掉等价。
-FLOOD_DEFAULT_THRESHOLD = 3
-FLOOD_MAX_THRESHOLD = 10
-FLOOD_DEFAULT_DURATION = 60
-FLOOD_MAX_DURATION = 30 * 24 * 3600  # 官方上限 30 天
-FLOOD_DEFAULT_REPLY = "刷屏太快，已禁言 {duration}"
-FLOOD_WINDOW = 1.0  # 秒：统计窗口
-FLOOD_WINDOW_MAX_KEYS = 1024  # 窗口字典超过这个数就清理一遍空条目
-FLOOD_FAIL_COOLDOWN = 10.0  # 禁言失败后这段时间内不再试，免得刷接口
 
 # QQ 官机的原生表情（含超级表情、收藏的表情包）不以 Unicode 字符下发，
 # 适配器会把 <faceType=4,...> 转成 [表情:描述] 或 [表情]。这类属于 QQ 自带
@@ -150,8 +137,6 @@ QR_CONCURRENCY = 2
 # 权限（40062003）。这类不刷 warning，否则群里一条漏撤就报一次，日志会被冲爆。
 RECALL_EXPIRED = "40064004"
 RECALL_FORBIDDEN = "40062003"
-# 禁言走的是另一个接口，但权限错误码相同：机器人不是管理员
-MUTE_FORBIDDEN = RECALL_FORBIDDEN
 
 
 def _has_emoji(text: str) -> bool:
@@ -200,15 +185,11 @@ class MessageRecall(Star):
         # 词表解析结果缓存：配置对象每被保存一次，原始文本才变，届时自动重算
         self._kw_raw: Any = None
         self._kw_pairs: list[tuple[str, str]] = []
-        # 刷屏检测的滑动窗口：(群, 成员) -> 最近 1 秒内每条消息的时间戳
-        self._flood_windows: dict[tuple[str, str], deque[float]] = {}
-        # 已禁言到什么时候（含失败后的短冷却）：冷却期内不再重复调用禁言接口
-        self._mute_until: dict[tuple[str, str], float] = {}
-        # 老版本有独立的「提示艾特人」开关，现在并入「撤回提示」：提示开着就艾特。
+        # 老版本有独立的「提示艾特人」开关，现在并入「全局提示」：提示开着就艾特。
         # 这里只清内存里的残留键，不主动写盘，等下次保存时自然从文件里消失。
         if "notify_at" in self.config:
             self.config.pop("notify_at", None)
-            logger.info("[kw_recall] 旧配置 notify_at 已并入「撤回提示」")
+            logger.info("[kw_recall] 旧配置 notify_at 已并入「全局提示」")
         logger.info(
             f"[kw_recall] v{PLUGIN_VERSION} 已加载，配置全在插件设置页，无群内指令"
         )
@@ -233,45 +214,6 @@ class MessageRecall(Star):
         if raw is None:
             raw = DEFAULT_REPLIES[key]
         return str(raw).strip()[:MAX_REPLY_LEN]
-
-    def _flood_threshold(self) -> int:
-        """每秒消息条数阈值，0~10；超出范围按边界裁剪，脏数据回退默认值。"""
-        raw = self._group("flood").get("threshold", FLOOD_DEFAULT_THRESHOLD)
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            return FLOOD_DEFAULT_THRESHOLD
-        return max(0, min(FLOOD_MAX_THRESHOLD, value))
-
-    def _flood_duration(self) -> int:
-        """禁言时长（秒），1~30 天；脏数据回退 60 秒。"""
-        raw = self._group("flood").get("duration", FLOOD_DEFAULT_DURATION)
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            return FLOOD_DEFAULT_DURATION
-        return max(1, min(FLOOD_MAX_DURATION, value))
-
-    def _flood_reply(self) -> str:
-        raw = self._group("flood").get("reply", FLOOD_DEFAULT_REPLY)
-        if raw is None:
-            raw = FLOOD_DEFAULT_REPLY
-        return str(raw).strip()[:MAX_REPLY_LEN]
-
-    def _flood_on(self) -> bool:
-        """刷屏检测是否生效：开关开着且阈值大于 0（滑块拖到 0 等于关）。"""
-        enabled = bool(self._group("flood").get("enabled", True))
-        return enabled and self._flood_threshold() > 0
-
-    @staticmethod
-    def _human_duration(seconds: int) -> str:
-        """把秒数写成「30 秒 / 1 分钟 / 1 分 30 秒」，用在提示文案里。"""
-        if seconds < 60:
-            return f"{seconds} 秒"
-        minutes, rest = divmod(seconds, 60)
-        if not rest:
-            return f"{minutes} 分钟"
-        return f"{minutes} 分 {rest} 秒"
 
     def _keyword_pairs(self) -> list[tuple[str, str]]:
         """返回 (原词, 小写词)；配置没改时直接复用缓存，避免每条消息重解析+重 lower。"""
@@ -512,133 +454,6 @@ class MessageRecall(Star):
         )
         await http.request(route)
 
-    @staticmethod
-    def _bot_http(event: AstrMessageEvent) -> Any:
-        """取 botpy 的 http 客户端；新版挂在 api._http，旧版在 api.http。"""
-        api = getattr(getattr(event, "bot", None), "api", None)
-        return getattr(api, "_http", None) or getattr(api, "http", None)
-
-    async def _group_request(
-        self,
-        event: AstrMessageEvent,
-        method: str,
-        path: str,
-        payload: dict[str, Any] | None = None,
-        **params: str,
-    ) -> Any:
-        """调群管理接口。GET 直接请求，POST 带 JSON 体。"""
-        if Route is None:
-            raise RuntimeError("未找到 botpy，当前环境无法调用群管理接口")
-        http = self._bot_http(event)
-        if http is None:
-            raise RuntimeError("当前 botpy 版本不支持该群管理接口")
-        route = Route(method, path, **params)
-        if payload is None:
-            return await http.request(route)
-        try:
-            return await http.request(route, json=payload)
-        except TypeError:
-            # 个别老版本 request 没有 json 关键字，退回自己序列化
-            return await http.request(route, data=json.dumps(payload))
-
-    async def _mute_member(
-        self, event: AstrMessageEvent, member_openid: str, seconds: int
-    ) -> None:
-        """禁言一个成员：op=add，到期时间用 RFC3339（官方要求）。"""
-        expire_at = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(
-            timespec="seconds"
-        )
-        await self._group_request(
-            event,
-            "POST",
-            "/v2/groups/{group_openid}/restrict_chat_setting",
-            {
-                "members": [
-                    {
-                        "op": "add",
-                        "member_openid": member_openid,
-                        "mute_expire_at": expire_at,
-                    }
-                ]
-            },
-            group_openid=str(event.get_group_id()),
-        )
-
-    # ------------------------------------------------------------------
-    # 刷屏检测（1 秒窗口 + 禁言）
-    # ------------------------------------------------------------------
-
-    def _prune_flood(self, now: float) -> None:
-        """字典太大时清掉过期条目，长期运行不会越攒越多。"""
-        if len(self._mute_until) > FLOOD_WINDOW_MAX_KEYS:
-            for key, until in list(self._mute_until.items()):
-                if until <= now:
-                    self._mute_until.pop(key, None)
-        if len(self._flood_windows) > FLOOD_WINDOW_MAX_KEYS:
-            for key, window in list(self._flood_windows.items()):
-                if not window:
-                    self._flood_windows.pop(key, None)
-
-    async def _check_flood(self, event: AstrMessageEvent) -> str:
-        """记一条消息；1 秒内达到阈值就禁言，返回要发的提示（空串表示不发言）。
-
-        阈值按「条/秒」算：窗口固定 1 秒，拖到 3 就是 1 秒 3 条触发。禁言成功后
-        按禁言时长做冷却，冷却期内的消息不再计数，也不会重复调接口。
-        """
-        if not self._flood_on():
-            return ""
-        # 管理员与群主禁不了，也不该禁；机器人自己更不会走到这里
-        if self._is_group_admin(event):
-            return ""
-
-        group_id = str(event.get_group_id() or "")
-        sender_id = str(event.get_sender_id() or "")
-        if not group_id or not sender_id:
-            return ""
-
-        now = time.monotonic()
-        self._prune_flood(now)
-        key = (group_id, sender_id)
-        if self._mute_until.get(key, 0.0) > now:
-            return ""
-
-        window = self._flood_windows.setdefault(key, deque())
-        window.append(now)
-        while window and now - window[0] > FLOOD_WINDOW:
-            window.popleft()
-
-        threshold = self._flood_threshold()
-        if len(window) < threshold:
-            return ""
-
-        count = len(window)
-        window.clear()
-        seconds = self._flood_duration()
-        try:
-            await self._mute_member(event, sender_id, seconds)
-        except Exception as exc:
-            detail = str(exc)
-            # 失败也压一段冷却，否则一个人刷屏会连着打接口、刷满日志
-            self._mute_until[key] = now + FLOOD_FAIL_COOLDOWN
-            if MUTE_FORBIDDEN in detail:
-                logger.debug(f"[kw_recall] 禁言失败（无管理权限）：{detail[:120]}")
-            else:
-                logger.warning(f"[kw_recall] 禁言失败：{detail[:200]}")
-            return ""
-
-        self._mute_until[key] = now + seconds
-        logger.info(
-            f"[kw_recall] 刷屏禁言 {sender_id} {seconds}s（1 秒 {count} 条，"
-            f"阈值 {threshold}）"
-        )
-
-        if not self._notify():
-            return ""
-        text = self._flood_reply()
-        if not text:
-            return ""
-        return text.replace("{duration}", self._human_duration(seconds))
-
     # ------------------------------------------------------------------
     # 消息监听
     # ------------------------------------------------------------------
@@ -646,21 +461,9 @@ class MessageRecall(Star):
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     @filter.platform_adapter_type(QQ_OFFICIAL_TYPES)
     async def on_group_message(self, event: AstrMessageEvent):
-        """群消息入口：刷屏检测、五类规则。"""
+        """群消息入口：五类规则命中就撤回。"""
         text = event.message_str or ""
 
-        # 1. 刷屏检测：与五类规则互相独立，禁言后本条仍可能继续命中撤回规则
-        flood_reply = await self._check_flood(event)
-        if flood_reply:
-            sender_id = event.get_sender_id()
-            if sender_id:
-                yield event.chain_result(
-                    [Comp.At(qq=sender_id), Comp.Plain(f" {flood_reply}")]
-                )
-            else:
-                yield event.plain_result(flood_reply)
-
-        # 2. 五类规则
         active = self._active_types()
         if not active:
             return
