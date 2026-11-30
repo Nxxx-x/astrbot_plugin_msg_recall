@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 from collections import OrderedDict
@@ -36,7 +37,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.16.0"
+PLUGIN_VERSION = "1.16.1"
 
 
 MAX_KEYWORDS = 200
@@ -90,7 +91,13 @@ AT_TAG_RE = re.compile(r"<qqbot-at-user\b[^>]*>|<@!?[^>]*>", re.IGNORECASE)
 
 
 def _strip_markup(text: str) -> str:
-    """剥掉官机的 @ 与表情标签，只留用户真正打的文字。"""
+    """剥掉官机的 @ 与表情标签，只留用户真正打的文字。
+
+    两个标签都以 `[` 或 `<` 开头，正文里没有这两个字符时直接返回，
+    省掉两次正则扫描——群里绝大多数消息都走这条快路。
+    """
+    if "[" not in text and "<" not in text:
+        return text
     return AT_TAG_RE.sub("", FACE_TAG_RE.sub("", text))
 
 
@@ -139,15 +146,17 @@ RECALL_EXPIRED = "40064004"
 RECALL_FORBIDDEN = "40062003"
 
 
-def _has_emoji(text: str) -> bool:
+def _has_emoji(text: str, stripped: bool = False) -> bool:
     """判断文本里有没有 Unicode emoji（😀 ❤️ 👍 这类），有一个就算命中。
 
     规则只关心"有没有"，找到第一个就返回，不做全量计数——群里大部分消息
     不含表情，短路判断比逐簇统计省一大截。
     QQ 原生表情 / 超级表情（适配器转成的 [表情:捂脸]、[表情]）不算 emoji，
     这些标签和 @ 标签在判断前统一剥掉，避免标签里的描述文字干扰。
+
+    调用方已经剥过标签时传 stripped=True，避免重复两次正则替换。
     """
-    rest = _strip_markup(text)
+    rest = text if stripped else _strip_markup(text)
 
     if _PICTO_RE is not None:
         return _PICTO_RE.search(rest) is not None
@@ -254,7 +263,7 @@ class MessageRecall(Star):
             if found:
                 return "number", f"号码 {found.group(0)}"
 
-        if self._on("emoji") and _has_emoji(text):
+        if self._on("emoji") and _has_emoji(text, stripped=True):
             return "emoji", "含 emoji"
 
         return None
@@ -312,8 +321,14 @@ class MessageRecall(Star):
         convert = getattr(image, "convert_to_file_path", None)
         if not callable(convert):
             return ""
+        # 适配器实现不一：多数是协程，也有直接返回路径字符串的同步版本。
+        # 两种都接住，免得同步实现被 wait_for 判成不可等待对象直接报错。
         try:
-            path = await asyncio.wait_for(convert(), timeout=IMAGE_DOWNLOAD_TIMEOUT)
+            result = convert()
+            if inspect.isawaitable(result):
+                path = await asyncio.wait_for(result, timeout=IMAGE_DOWNLOAD_TIMEOUT)
+            else:
+                path = result
         except Exception as exc:
             logger.debug(f"[kw_recall] 图片下载失败：{exc}")
             return ""
@@ -329,19 +344,29 @@ class MessageRecall(Star):
         return str(path)
 
     def _get_qr_detector(self):
+        """懒加载 OpenCV 检测器；缺库或初始化失败只警告一次，之后直接降级。
+
+        不重复尝试 import：缺库时每条带图消息都抛一次 ImportError 纯属浪费，
+        装完依赖重启插件即可恢复（日志里也是这么提示的）。
+        """
         if self._qr_detector is not None:
             return self._qr_detector
+        if self._qr_missing_warned:
+            return None
         try:
             import cv2  # type: ignore
-        except Exception:
-            if not self._qr_missing_warned:
-                self._qr_missing_warned = True
+
+            self._qr_detector = cv2.QRCodeDetector()
+        except Exception as exc:
+            self._qr_missing_warned = True
+            if isinstance(exc, ImportError):
                 logger.warning(
                     "[kw_recall] 未安装 opencv-python-headless，二维码撤回不可用；"
                     "请 pip install opencv-python-headless 后重启"
                 )
+            else:
+                logger.warning(f"[kw_recall] 二维码检测器初始化失败，已跳过：{exc}")
             return None
-        self._qr_detector = cv2.QRCodeDetector()
         return self._qr_detector
 
     @staticmethod
@@ -462,6 +487,11 @@ class MessageRecall(Star):
     @filter.platform_adapter_type(QQ_OFFICIAL_TYPES)
     async def on_group_message(self, event: AstrMessageEvent):
         """群消息入口：五类规则命中就撤回。"""
+        # 群主与管理员的消息本来就撤不了，也不该撤。放在最前面直接跳过：
+        # 否则管理员发一张图，仍会下载并解码一遍二维码，纯属白烧 CPU。
+        if self._is_group_admin(event):
+            return
+
         text = event.message_str or ""
 
         active = self._active_types()
@@ -478,9 +508,6 @@ class MessageRecall(Star):
             return
 
         hit_type, reason = hit
-
-        if self._is_group_admin(event):
-            return
 
         message_id = getattr(event.message_obj, "message_id", "")
         if not message_id:
