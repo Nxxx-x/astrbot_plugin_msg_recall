@@ -1,6 +1,6 @@
 # 消息撤回 · QQ 官方机器人
 
-给 AstrBot 的 QQ 官方机器人（`qq_official` / `qq_official_webhook`）加一层自动撤回机制：群消息命中 **违禁词 / 链接 / 号码 / 二维码 / Emoji** 就调用官方接口撤回，五类规则各自可开关、各自配提示文案。
+给 AstrBot 的 QQ 官方机器人（`qq_official` / `qq_official_webhook`）加一层自动撤回：群消息命中 **违禁词 / 链接 / 号码 / 二维码 / Emoji** 就调用官方接口撤回，五类规则可分别开关、各配提示文案。
 
 全自动判定，**没有任何群内指令和按钮**，装完就默默干活；所有设置都在 AstrBot 管理面板的插件配置页里，群成员碰不到。
 
@@ -10,7 +10,7 @@
 | 仓库 | [Nxxx-x/astrbot_plugin_kw_recall](https://github.com/Nxxx-x/astrbot_plugin_kw_recall) |
 | 支持平台 | `qq_official`、`qq_official_webhook` |
 | AstrBot 版本 | `>= 4.16,< 5` |
-| 当前版本 | 1.16.1（以 `metadata.yaml` 为准） |
+| 当前版本 | 1.17.0（以 `metadata.yaml` 为准） |
 | 依赖 | `opencv-python-headless`、`regex`（均可选，缺失只影响对应功能） |
 | 许可 | MIT |
 

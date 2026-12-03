@@ -1,8 +1,8 @@
 name: astrbot_plugin_kw_recall
 display_name: 消息撤回
-short_desc: QQ 官方机器人自动撤回违禁词、链接、号码、二维码、Emoji，全部在后台配置
-desc: 面向 QQ 官方机器人适配器的消息管理插件。群消息命中违禁词、链接、5 位及以上连续数字、二维码图片或 Unicode Emoji 时调用官方撤回接口删除（QQ 自带表情、@ 标签不参与判断）。五类规则默认全部开启，可在插件设置页逐类开关、各配提示文案，提示会艾特当事人。不注册任何聊天指令、不下发按钮，全部配置都在插件设置页，群成员无法通过发消息改动。
-version: 1.16.1
+short_desc: QQ 官方机器人自动撤回违禁词、链接、号码、二维码、Emoji
+desc: 面向 QQ 官方机器人的消息撤回插件：群消息命中违禁词、链接、5 位以上连续数字、二维码或 Emoji 时自动撤回，五类规则可分别开关、各自设置提示文案。无群内指令与按钮，全部在后台配置。
+version: 1.17.0
 author: 小雨季
 repo: https://github.com/Nxxx-x/astrbot_plugin_kw_recall
 social_link: https://github.com/Nxxx-x
