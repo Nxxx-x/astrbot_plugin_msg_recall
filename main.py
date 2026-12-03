@@ -37,7 +37,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.1"
 
 
 MAX_KEYWORDS = 200
@@ -135,6 +135,8 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 # 单张图的下载与解码上限，防止一张超大图长期占着线程
 IMAGE_DOWNLOAD_TIMEOUT = 8
+# 图片下载并发上限：群里突发送图时把带宽 / 磁盘占用压平，判定结果不变，只是排队
+IMAGE_DOWNLOAD_CONCURRENCY = 4
 QR_DECODE_TIMEOUT = 10
 # 同一张图（同一 URL / 文件名）只解码一次，群里反复转发的表情包不再重复算
 QR_CACHE_SIZE = 256
@@ -188,8 +190,14 @@ class MessageRecall(Star):
         self.config = config if isinstance(config, dict) else {}
         self._qr_detector = None
         self._qr_missing_warned = False
+        # OpenCV / NumPy 模块引用：detector 就绪时一并缓存，供解码线程复用，
+        # 避免每条带图消息在线程里重复 import
+        self._cv2: Any = None
+        self._np: Any = None
         # 解码是 CPU 密集操作，用信号量限制并发；同时避免把事件循环线程池占满
         self._qr_sem = asyncio.Semaphore(QR_CONCURRENCY)
+        # 图片下载同样限流：官方图片走网络，洪峰时不设上限会把带宽 / 临时文件打满
+        self._dl_sem = asyncio.Semaphore(IMAGE_DOWNLOAD_CONCURRENCY)
         self._qr_cache: OrderedDict[str, str] = OrderedDict()
         # 词表解析结果缓存：配置对象每被保存一次，原始文本才变，届时自动重算
         self._kw_raw: Any = None
@@ -323,15 +331,18 @@ class MessageRecall(Star):
             return ""
         # 适配器实现不一：多数是协程，也有直接返回路径字符串的同步版本。
         # 两种都接住，免得同步实现被 wait_for 判成不可等待对象直接报错。
-        try:
-            result = convert()
-            if inspect.isawaitable(result):
-                path = await asyncio.wait_for(result, timeout=IMAGE_DOWNLOAD_TIMEOUT)
-            else:
-                path = result
-        except Exception as exc:
-            logger.debug(f"[kw_recall] 图片下载失败：{exc}")
-            return ""
+        async with self._dl_sem:
+            try:
+                result = convert()
+                if inspect.isawaitable(result):
+                    path = await asyncio.wait_for(
+                        result, timeout=IMAGE_DOWNLOAD_TIMEOUT
+                    )
+                else:
+                    path = result
+            except Exception as exc:
+                logger.debug(f"[kw_recall] 图片下载失败：{exc}")
+                return ""
 
         try:
             if not path or not os.path.isfile(path):
@@ -343,11 +354,12 @@ class MessageRecall(Star):
             return ""
         return str(path)
 
-    def _get_qr_detector(self):
+    def _get_qr_detector(self) -> Any:
         """懒加载 OpenCV 检测器；缺库或初始化失败只警告一次，之后直接降级。
 
         不重复尝试 import：缺库时每条带图消息都抛一次 ImportError 纯属浪费，
         装完依赖重启插件即可恢复（日志里也是这么提示的）。
+        成功后把 cv2 / numpy 模块也缓存到 self，解码线程直接复用。
         """
         if self._qr_detector is not None:
             return self._qr_detector
@@ -355,7 +367,10 @@ class MessageRecall(Star):
             return None
         try:
             import cv2  # type: ignore
+            import numpy as np  # type: ignore
 
+            self._cv2 = cv2
+            self._np = np
             self._qr_detector = cv2.QRCodeDetector()
         except Exception as exc:
             self._qr_missing_warned = True
@@ -405,7 +420,9 @@ class MessageRecall(Star):
         async with self._qr_sem:
             try:
                 return await asyncio.wait_for(
-                    asyncio.to_thread(self._decode_qr_sync, detector, path),
+                    asyncio.to_thread(
+                        self._decode_qr_sync, self._cv2, self._np, detector, path
+                    ),
                     timeout=QR_DECODE_TIMEOUT,
                 )
             except asyncio.TimeoutError:
@@ -416,12 +433,7 @@ class MessageRecall(Star):
                 return ""
 
     @staticmethod
-    def _decode_qr_sync(detector, path: str) -> str:
-        try:
-            import cv2  # type: ignore
-            import numpy as np  # type: ignore
-        except Exception:
-            return ""
+    def _decode_qr_sync(cv2, np, detector, path: str) -> str:
         try:
             buffer = np.fromfile(path, dtype=np.uint8)
             if buffer.size == 0:

@@ -4,7 +4,7 @@ AstrBot 插件。QQ 官方机器人（`qq_official` / `qq_official_webhook`）�
 
 | 项目 | 说明 |
 |---|---|
-| 当前版本 | 2.0.0 |
+| 当前版本 | 2.0.1 |
 | 支持平台 | `qq_official`、`qq_official_webhook` |
 | AstrBot | `>= 4.16,< 5` |
 | 依赖 | `opencv-python-headless`、`regex`（可选，缺失只影响对应功能） |
