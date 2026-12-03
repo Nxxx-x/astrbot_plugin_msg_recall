@@ -3,12 +3,12 @@
     "description": "全局提示",
     "type": "bool",
     "default": true,
-    "hint": "撤回后是否发提示并艾特当事人；关闭则只撤回、不发言。五类规则的提示文案都受它控制"
+    "hint": "撤回后是否提示并艾特当事人；关闭则静默撤回"
   },
   "keyword": {
     "description": "违禁词撤回",
     "type": "object",
-    "hint": "消息包含任一违禁词就撤回，不区分英文大小写",
+    "hint": "包含任一违禁词即撤回，不区分大小写",
     "items": {
       "enabled": {
         "description": "启用违禁词撤回",
@@ -19,20 +19,20 @@
         "description": "违禁词列表",
         "type": "text",
         "default": "",
-        "hint": "一行一个，最多 200 个，每个最长 50 字。建议每个词 2 字以上，太短容易误撤"
+        "hint": "一行一个，最多 200 个；每个词建议 2 字以上，避免误撤"
       },
       "reply": {
         "description": "提示文案",
         "type": "string",
         "default": "消息含有违禁词，已撤回",
-        "hint": "留空表示这一类撤回后不发言"
+        "hint": "留空则静默撤回"
       }
     }
   },
   "link": {
     "description": "链接撤回",
     "type": "object",
-    "hint": "认协议头、www 开头、常见域名后缀和裸 IP；main.py、3.14 这类不算",
+    "hint": "协议头、www、域名后缀、裸 IP；main.py、3.14 不算",
     "items": {
       "enabled": {
         "description": "启用链接撤回",
@@ -43,14 +43,14 @@
         "description": "提示文案",
         "type": "string",
         "default": "请勿发送链接，已撤回",
-        "hint": "留空表示这一类撤回后不发言"
+        "hint": "留空则静默撤回"
       }
     }
   },
   "number": {
     "description": "号码撤回",
     "type": "object",
-    "hint": "连续 5 位及以上数字视为号码，如 12345、88888；123 45 中间断开不算",
+    "hint": "连续 5 位及以上数字；中途断开不算",
     "items": {
       "enabled": {
         "description": "启用号码撤回",
@@ -61,14 +61,14 @@
         "description": "提示文案",
         "type": "string",
         "default": "请勿发送号码，已撤回",
-        "hint": "留空表示这一类撤回后不发言"
+        "hint": "留空则静默撤回"
       }
     }
   },
   "qrcode": {
     "description": "二维码撤回",
     "type": "object",
-    "hint": "下载消息里的图片并用 OpenCV 解码，能读出二维码内容就撤回。需要安装 requirements.txt 里的 opencv-python-headless",
+    "hint": "下载图片用 OpenCV 解码，读出即撤回；需 opencv-python-headless",
     "items": {
       "enabled": {
         "description": "启用二维码撤回",
@@ -79,14 +79,14 @@
         "description": "提示文案",
         "type": "string",
         "default": "请勿发送二维码，已撤回",
-        "hint": "留空表示这一类撤回后不发言"
+        "hint": "留空则静默撤回"
       }
     }
   },
   "emoji": {
     "description": "Emoji 撤回",
     "type": "object",
-    "hint": "只认 😀 ❤️ 👍 这类 Unicode 字符，出现一个就撤；QQ 自带表情（小黄脸、表情包）和 @ 不参与判断",
+    "hint": "出现任意 Unicode emoji 即撤回；QQ 自带表情和 @ 不参与",
     "items": {
       "enabled": {
         "description": "启用 Emoji 撤回",
@@ -97,7 +97,7 @@
         "description": "提示文案",
         "type": "string",
         "default": "请勿发送emoji，已撤回",
-        "hint": "留空表示这一类撤回后不发言"
+        "hint": "留空则静默撤回"
       }
     }
   }
