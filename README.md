@@ -32,7 +32,7 @@ QQ 官机的群消息撤回有几个绕不开的限制：接口没被 SDK 封装
 
 保存即生效，不用重载插件，违禁词列表也是改完下一句消息就按新词表判断。
 
-> v1.15.0 起移除了群内 `菜单` 按钮面板与「一键解禁」，配置全部回到后台；v1.16.0 起移除了刷屏检测与自动禁言，插件只做撤回。历史见 [CHANGELOG.md](CHANGELOG.md)。
+> v1.15.0 起移除了群内 `菜单` 按钮面板与「一键解禁」，配置全部回到后台；v1.16.0 起移除了刷屏检测与自动禁言，插件只做撤回。
 
 ## 五类规则
 
@@ -203,11 +203,10 @@ astrbot_plugin_kw_recall/
 ├── pyproject.toml      # ruff 配置
 ├── logo.png
 ├── README.md           # 使用说明
-├── CHANGELOG.md        # 版本变更记录
 └── LICENSE
 ```
 
-版本变更记录见 [CHANGELOG.md](CHANGELOG.md)；发版时先把 `metadata.yaml` 的 `version` 改好，再在 CHANGELOG 里补一条同号记录。
+发版时把 `metadata.yaml` 的 `version` 改好即可。
 
 ## 许可
 
