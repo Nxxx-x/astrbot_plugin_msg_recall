@@ -1,4 +1,4 @@
-"""消息撤回 · 面向 QQ 官方机器人适配器（qq_official / qq_official_webhook）。
+"""撤回消息 · 面向 QQ 官方机器人适配器（qq_official / qq_official_webhook）。
 
 支持五类命中：违禁词、链接、5 位及以上连续数字、二维码图片、Emoji，五类默认全部
 开启，命中后调用官方 DELETE 接口撤回。
@@ -37,7 +37,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "2.0.1"
+PLUGIN_VERSION = "1.0.0"
 
 
 MAX_KEYWORDS = 200
