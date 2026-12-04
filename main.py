@@ -37,7 +37,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "3.2.0"
 
 
 MAX_KEYWORDS = 200
