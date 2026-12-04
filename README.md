@@ -4,7 +4,7 @@ AstrBot 插件。QQ 官方机器人（`qq_official` / `qq_official_webhook`）�
 
 | 项目 | 说明 |
 |---|---|
-| 当前版本 | 3.2.0 |
+| 当前版本 | 1.0.0 |
 | 支持平台 | `qq_official`、`qq_official_webhook` |
 | AstrBot | `>= 4.16,< 5` |
 | 依赖 | `opencv-python-headless`、`regex`（可选，缺失只影响对应功能） |
@@ -26,7 +26,7 @@ QQ 自带表情（`[表情:捂脸]`）和 @ 标签在匹配前剥掉，不参与
 
 ## 安装
 
-插件市场搜「消息撤回」安装；或把 `astrbot_plugin_kw_recall.zip` 解压到 `AstrBot/data/plugins/`，覆盖前先删旧目录。装完点重载。
+插件市场搜「消息撤回」安装；或把 `astrbot_plugin_msg_recall.zip` 解压到 `AstrBot/data/plugins/`，覆盖前先删旧目录。装完点重载。
 
 ## 指令
 
