@@ -5,6 +5,12 @@
     "default": true,
     "hint": "撤回后是否提示并艾特当事人；关闭则静默撤回"
   },
+  "skip_admins": {
+    "description": "管理员消息不撤回",
+    "type": "bool",
+    "default": true,
+    "hint": "AstrBot 后台设置为管理员的账号，其消息不参与判定、不撤回"
+  },
   "keyword": {
     "description": "违禁词撤回",
     "type": "object",
