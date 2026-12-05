@@ -37,7 +37,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 
 
 MAX_KEYWORDS = 200
@@ -221,6 +221,10 @@ class MessageRecall(Star):
 
     def _notify(self) -> bool:
         return bool(self.config.get("notify", True))
+
+    def _skip_admins(self) -> bool:
+        """AstrBot 后台配置的管理员，其消息是否免撤；默认开。"""
+        return bool(self.config.get("skip_admins", True))
 
     def _on(self, key: str) -> bool:
         raw = self._group(key).get("enabled", DEFAULT_ENABLED.get(key, True))
@@ -460,6 +464,21 @@ class MessageRecall(Star):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _is_astrbot_admin(event: AstrMessageEvent) -> bool:
+        """发送者是否是 AstrBot 后台配置的管理员（`admins_id`）。
+
+        框架在唤醒检查阶段已按 admins_id 把 `event.role` 置为 admin，
+        这里直接读结论，不用再自己比对 ID 列表；老版本事件没有该方法时按否处理。
+        """
+        checker = getattr(event, "is_admin", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except Exception:
+            return False
+
+    @staticmethod
     def _is_group_admin(event: AstrMessageEvent) -> bool:
         """群主 / 管理员发的消息不撤，避免得罪人和无权限报错。"""
         raw = getattr(event.message_obj, "raw_message", None)
@@ -499,6 +518,10 @@ class MessageRecall(Star):
     @filter.platform_adapter_type(QQ_OFFICIAL_TYPES)
     async def on_group_message(self, event: AstrMessageEvent):
         """群消息入口：五类规则命中就撤回。"""
+        # AstrBot 后台设置的管理员：开关开着时整体跳过，连规则都不走。
+        if self._skip_admins() and self._is_astrbot_admin(event):
+            return
+
         # 群主与管理员的消息本来就撤不了，也不该撤。放在最前面直接跳过：
         # 否则管理员发一张图，仍会下载并解码一遍二维码，纯属白烧 CPU。
         if self._is_group_admin(event):
