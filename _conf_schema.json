@@ -5,11 +5,11 @@
     "default": true,
     "hint": "撤回后是否提示并艾特当事人；关闭则静默撤回"
   },
-  "skip_admins": {
-    "description": "管理员消息不撤回",
-    "type": "bool",
-    "default": true,
-    "hint": "AstrBot 后台设置为管理员的账号，其消息不参与判定、不撤回"
+  "skip_ids": {
+    "description": "不撤回的成员 ID",
+    "type": "text",
+    "default": "",
+    "hint": "一行一个 openid；留空不启用。QQ 官方只下发 openid，可从 debug 日志复制"
   },
   "keyword": {
     "description": "违禁词撤回",
