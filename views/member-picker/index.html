@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>免撤名单</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --line: var(--astrbot-color-border, #e3e6ea);
+        --muted: var(--astrbot-color-text-secondary, #6b7280);
+        --surface: var(--astrbot-color-surface, #f7f8fa);
+        --primary: var(--astrbot-color-primary, #3b82f6);
+        --on-primary: var(--astrbot-color-on-primary, #fff);
+        --error: var(--astrbot-color-error, #dc2626);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 18px 20px 14px;
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+        color: var(--astrbot-color-text, #1f2329);
+        background: var(--astrbot-color-background, #fff);
+      }
+      h1 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 600;
+      }
+      .sub {
+        margin: 2px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      select,
+      input:not([type="checkbox"]),
+      button {
+        font: inherit;
+        color: inherit;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 6px 10px;
+        background: var(--astrbot-color-background, #fff);
+      }
+      select {
+        max-width: 260px;
+      }
+      .bar input {
+        flex: 1;
+        min-width: 140px;
+      }
+      button {
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--primary);
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      button.primary {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: var(--on-primary);
+      }
+      .notice {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .list {
+        flex: 1;
+        min-height: 120px;
+        overflow: auto;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+      }
+      .row {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        padding: 9px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      .row:last-child {
+        border-bottom: 0;
+      }
+      .row:hover {
+        background: var(--surface);
+      }
+      .row input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        margin: 0;
+        flex: none;
+        accent-color: var(--primary);
+      }
+      .who {
+        flex: 1;
+        min-width: 0;
+      }
+      .name {
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .oid {
+        color: var(--muted);
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .tag {
+        flex: none;
+        font-size: 12px;
+        color: var(--muted);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        padding: 0 8px;
+      }
+      .empty {
+        margin: 0;
+        padding: 28px 16px;
+        text-align: center;
+        color: var(--muted);
+      }
+      footer {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        font-size: 13px;
+      }
+      .spacer {
+        flex: 1;
+      }
+      #status {
+        color: var(--muted);
+      }
+      #status.error {
+        color: var(--error);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>免撤名单</h1>
+      <p class="sub">勾选的人，消息不参与判定、也不会被撤回。名单按成员记录，不区分群。</p>
+    </header>
+
+    <div class="bar">
+      <select id="group" aria-label="选择群"></select>
+      <button id="remote" title="调用官方群成员接口，需要白名单权限">从服务器获取</button>
+      <button id="reload">刷新</button>
+      <input id="search" placeholder="搜昵称或 openid" />
+    </div>
+
+    <div id="notice" class="notice" hidden></div>
+    <div class="list" id="list"></div>
+
+    <footer>
+      <span id="summary">已选 0 人</span>
+      <span class="spacer"></span>
+      <span id="status"></span>
+      <button id="save" class="primary">保存</button>
+    </footer>
+
+    <script type="module">
+      const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
+      const $ = (id) => document.getElementById(id);
+      const listEl = $("list");
+      const groupEl = $("group");
+      const searchEl = $("search");
+      const noticeEl = $("notice");
+      const statusEl = $("status");
+      const summaryEl = $("summary");
+      const saveEl = $("save");
+      const remoteEl = $("remote");
+      const reloadEl = $("reload");
+
+      let selected = new Set();
+      let members = [];
+      let groupId = "";
+      let busy = false;
+
+      function setStatus(text, isError = false) {
+        statusEl.textContent = text || "";
+        statusEl.className = isError ? "error" : "";
+      }
+
+      function setBusy(value) {
+        busy = value;
+        remoteEl.disabled = value;
+        reloadEl.disabled = value;
+        saveEl.disabled = value;
+      }
+
+      function updateSummary() {
+        summaryEl.textContent = `已选 ${selected.size} 人`;
+      }
+
+      function roleLabel(role) {
+        if (role === "owner") return "群主";
+        if (role === "admin") return "管理员";
+        return "";
+      }
+
+      function render() {
+        const keyword = searchEl.value.trim().toLowerCase();
+        const rows = members.filter((item) => {
+          if (!keyword) return true;
+          return (
+            (item.name || "").toLowerCase().includes(keyword) ||
+            (item.openid || "").toLowerCase().includes(keyword)
+          );
+        });
+
+        if (!rows.length) {
+          const hint = members.length
+            ? "没有匹配的成员。"
+            : "这个群还没有记录到成员。让群里有人发条消息，再点刷新；有白名单权限可以点「从服务器获取」。";
+          listEl.innerHTML = `<p class="empty">${hint}</p>`;
+          return;
+        }
+
+        const frag = document.createDocumentFragment();
+        for (const item of rows) {
+          const key = (item.openid || "").toLowerCase();
+          const row = document.createElement("label");
+          row.className = "row";
+
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = selected.has(key);
+          box.addEventListener("change", () => {
+            if (box.checked) selected.add(key);
+            else selected.delete(key);
+            updateSummary();
+            setStatus("");
+          });
+
+          const who = document.createElement("div");
+          who.className = "who";
+          const name = document.createElement("div");
+          name.className = "name";
+          name.textContent = item.name || "（未记录昵称）";
+          const oid = document.createElement("div");
+          oid.className = "oid";
+          oid.textContent = item.openid;
+          who.append(name, oid);
+
+          row.append(box, who);
+
+          const label = roleLabel(item.role);
+          if (label) {
+            const tag = document.createElement("span");
+            tag.className = "tag";
+            tag.textContent = label;
+            row.append(tag);
+          }
+
+          frag.append(row);
+        }
+        listEl.replaceChildren(frag);
+      }
+
+      async function loadMembers(remote) {
+        if (!groupId) {
+          setStatus("还没有可用的群。", true);
+          return;
+        }
+        setBusy(true);
+        setStatus(remote ? "正在请求官方成员列表…" : "加载中…");
+        noticeEl.hidden = true;
+        try {
+          const data = await bridge.apiGet("members", {
+            group: groupId,
+            remote: remote ? 1 : 0,
+          });
+          members = data.members || [];
+          for (const key of data.selected || []) selected.add(key);
+          updateSummary();
+          render();
+          if (data.notice) {
+            noticeEl.textContent = data.notice;
+            noticeEl.hidden = false;
+          }
+          setStatus(
+            data.source === "remote"
+              ? `已从服务器获取 ${members.length} 人`
+              : `本地记录 ${members.length} 人`,
+          );
+        } catch (error) {
+          setStatus(error?.message || "加载失败", true);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function loadGroups() {
+        setBusy(true);
+        setStatus("加载中…");
+        try {
+          const data = await bridge.apiGet("members");
+          selected = new Set((data.selected || []).map((item) => String(item).toLowerCase()));
+          updateSummary();
+
+          const groups = data.groups || [];
+          groupEl.replaceChildren(
+            ...groups.map((item) => {
+              const option = document.createElement("option");
+              option.value = item.id;
+              option.textContent = `${item.name}（${item.count} 人）`;
+              return option;
+            }),
+          );
+
+          if (!groups.length) {
+            listEl.innerHTML =
+              '<p class="empty">还没有记录到任何群成员。让群里有人发条消息，再回来点刷新。</p>';
+            setStatus("");
+            return;
+          }
+
+          groupId = groups[0].id;
+          await loadMembers(false);
+        } catch (error) {
+          setStatus(error?.message || "加载失败", true);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function save() {
+        setBusy(true);
+        setStatus("保存中…");
+        try {
+          const result = await bridge.apiPost("members/save", { ids: [...selected] });
+          if (Array.isArray(result.ids)) {
+            selected = new Set(result.ids.map((item) => String(item).toLowerCase()));
+            updateSummary();
+            render();
+          }
+          setStatus(`已保存，共 ${result.count ?? selected.size} 人`);
+        } catch (error) {
+          setStatus(error?.message || "保存失败", true);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      groupEl.addEventListener("change", () => {
+        groupId = groupEl.value;
+        setStatus("");
+        loadMembers(false);
+      });
+      searchEl.addEventListener("input", render);
+      reloadEl.addEventListener("click", () => loadMembers(false));
+      remoteEl.addEventListener("click", () => loadMembers(true));
+      saveEl.addEventListener("click", save);
+
+      if (!bridge) {
+        listEl.innerHTML = '<p class="empty">当前 AstrBot 版本不支持插件页面，请升级到 4.24.2 及以上。</p>';
+      } else {
+        await bridge.ready();
+        document.title = bridge.t("views.member-picker.title", "免撤名单");
+        await loadGroups();
+      }
+    </script>
+  </body>
+</html>
