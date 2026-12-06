@@ -37,12 +37,15 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 
 
 MAX_KEYWORDS = 200
 MAX_KEYWORD_LEN = 50
 MAX_REPLY_LEN = 200
+# 「不撤回的成员」名单：够用即可，避免配置页填上千行拖慢加载
+MAX_SKIP_IDS = 200
+MAX_ID_LEN = 64
 
 # 5 位及以上连续数字。中间被空格、标点断开的（如 "123 45"）不算，
 # 因为 \d{5,} 要求这几位数字彼此紧邻。
@@ -183,6 +186,27 @@ def _parse_keywords(raw: Any) -> list[str]:
     return words
 
 
+def _parse_ids(raw: Any) -> frozenset[str]:
+    """把配置里的多行文本解析成 ID 集合（统一小写，便于比对）。
+
+    兼容三种写法：多行文本、逗号/空格混排、以及配置框架可能给到的列表。
+    openid 大小写在不同版本里并不统一，统一转小写后比对最稳。
+    """
+    if isinstance(raw, (list, tuple)):
+        lines = [str(item) for item in raw]
+    else:
+        lines = re.split(r"[\s,，、;；]+", str(raw or ""))
+
+    ids: set[str] = set()
+    for line in lines:
+        value = line.strip().strip("\"'")[:MAX_ID_LEN].lower()
+        if value:
+            ids.add(value)
+        if len(ids) >= MAX_SKIP_IDS:
+            break
+    return frozenset(ids)
+
+
 class MessageRecall(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -202,6 +226,9 @@ class MessageRecall(Star):
         # 词表解析结果缓存：配置对象每被保存一次，原始文本才变，届时自动重算
         self._kw_raw: Any = None
         self._kw_pairs: list[tuple[str, str]] = []
+        # 免撤名单同样缓存，命中率低但每条消息都要查，没必要反复解析文本
+        self._skip_raw: Any = None
+        self._skip_set: frozenset[str] = frozenset()
         # 老版本有独立的「提示艾特人」开关，现在并入「全局提示」：提示开着就艾特。
         # 这里只清内存里的残留键，不主动写盘，等下次保存时自然从文件里消失。
         if "notify_at" in self.config:
@@ -222,9 +249,14 @@ class MessageRecall(Star):
     def _notify(self) -> bool:
         return bool(self.config.get("notify", True))
 
-    def _skip_admins(self) -> bool:
-        """AstrBot 后台配置的管理员，其消息是否免撤；默认开。"""
-        return bool(self.config.get("skip_admins", True))
+    def _skip_ids(self) -> frozenset[str]:
+        """手动填写的免撤成员 ID；留空即不启用，配置变了才重新解析。"""
+        raw = self.config.get("skip_ids", "")
+        if raw == self._skip_raw:
+            return self._skip_set
+        self._skip_raw = raw
+        self._skip_set = _parse_ids(raw)
+        return self._skip_set
 
     def _on(self, key: str) -> bool:
         raw = self._group(key).get("enabled", DEFAULT_ENABLED.get(key, True))
@@ -464,19 +496,41 @@ class MessageRecall(Star):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _is_astrbot_admin(event: AstrMessageEvent) -> bool:
-        """发送者是否是 AstrBot 后台配置的管理员（`admins_id`）。
+    def _sender_ids(event: AstrMessageEvent) -> tuple[str, ...]:
+        """收集可用于比对的身份标识：适配器给的发送者 ID + 原始报文里的 openid。
 
-        框架在唤醒检查阶段已按 admins_id 把 `event.role` 置为 admin，
-        这里直接读结论，不用再自己比对 ID 列表；老版本事件没有该方法时按否处理。
+        QQ 官机只下发 openid（拿不到 QQ 号），不同适配器把它放在不同字段里，
+        这里把常见的几个都收集起来，配置里填其中任意一个都能命中。
         """
-        checker = getattr(event, "is_admin", None)
-        if not callable(checker):
+        values: list[str] = []
+        getter = getattr(event, "get_sender_id", None)
+        if callable(getter):
+            try:
+                values.append(str(getter() or ""))
+            except Exception:
+                pass
+        raw = getattr(event.message_obj, "raw_message", None)
+        author = getattr(raw, "author", None)
+        for attr in ("member_openid", "user_openid", "id"):
+            value = getattr(author, attr, None)
+            if value:
+                values.append(str(value))
+        cleaned = [value.strip() for value in values if value and value.strip()]
+        # 去重但保持顺序，日志里看得清楚
+        return tuple(dict.fromkeys(cleaned))
+
+    def _is_skipped(self, event: AstrMessageEvent) -> bool:
+        """发送者是否在手动填写的免撤名单里；名单为空时不启用。"""
+        ids = self._skip_ids()
+        if not ids:
             return False
-        try:
-            return bool(checker())
-        except Exception:
-            return False
+        sender_ids = self._sender_ids(event)
+        if any(value.lower() in ids for value in sender_ids):
+            return True
+        if sender_ids:
+            # 名单开着但没命中：把 ID 写进 debug 日志，方便复制到配置里
+            logger.debug(f"[kw_recall] 免撤名单未命中，可填：{sender_ids[0]}")
+        return False
 
     @staticmethod
     def _is_group_admin(event: AstrMessageEvent) -> bool:
@@ -518,13 +572,13 @@ class MessageRecall(Star):
     @filter.platform_adapter_type(QQ_OFFICIAL_TYPES)
     async def on_group_message(self, event: AstrMessageEvent):
         """群消息入口：五类规则命中就撤回。"""
-        # AstrBot 后台设置的管理员：开关开着时整体跳过，连规则都不走。
-        if self._skip_admins() and self._is_astrbot_admin(event):
-            return
-
         # 群主与管理员的消息本来就撤不了，也不该撤。放在最前面直接跳过：
         # 否则管理员发一张图，仍会下载并解码一遍二维码，纯属白烧 CPU。
         if self._is_group_admin(event):
+            return
+
+        # 手动填写的免撤名单：命中就整体跳过，连规则都不走
+        if self._is_skipped(event):
             return
 
         text = event.message_str or ""
