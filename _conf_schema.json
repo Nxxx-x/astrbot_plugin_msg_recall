@@ -9,7 +9,7 @@
     "description": "不撤回的成员 ID",
     "type": "text",
     "default": "",
-    "hint": "一行一个 openid；留空不启用。QQ 官方只下发 openid，可从 debug 日志复制"
+    "hint": "一行一个 openid；留空不启用。AstrBot ≥ 4.24.2 可在插件页面勾选"
   },
   "keyword": {
     "description": "违禁词撤回",

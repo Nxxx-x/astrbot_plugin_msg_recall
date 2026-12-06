@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import os
 import re
+import time
 from collections import OrderedDict
 from typing import Any
 
@@ -32,12 +33,21 @@ try:  # 官机适配器依赖 botpy，理论上必装；缺失时插件仍可加
 except Exception:  # pragma: no cover
     Route = None  # type: ignore[assignment]
 
+try:  # 插件可视化视图的后端 API，AstrBot 4.24.2 起提供
+    from astrbot.api.web import error_response, json_response, request
+except Exception:  # pragma: no cover
+    error_response = None  # type: ignore[assignment]
+    json_response = None  # type: ignore[assignment]
+    request = None  # type: ignore[assignment]
+
+PLUGIN_NAME = "astrbot_plugin_msg_recall"
+
 QQ_OFFICIAL_TYPES = (
     filter.PlatformAdapterType.QQOFFICIAL
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 
 
 MAX_KEYWORDS = 200
@@ -46,6 +56,16 @@ MAX_REPLY_LEN = 200
 # 「不撤回的成员」名单：够用即可，避免配置页填上千行拖慢加载
 MAX_SKIP_IDS = 200
 MAX_ID_LEN = 64
+
+# 本地记录的群成员：官方成员列表接口是内邀能力，多数机器人拿不到，
+# 所以把群里发过言的人记下来，给「免撤名单」页面兜底。
+MAX_SEEN_PER_GROUP = 500
+MAX_SEEN_GROUPS = 20
+SEEN_FLUSH_INTERVAL = 60.0
+SEEN_KV_KEY = "member_cache"
+MEMBER_PAGE_LIMIT = 30
+MEMBER_MAX_PAGES = 10
+OFFICIAL_FORBIDDEN = "11253"
 
 # 5 位及以上连续数字。中间被空格、标点断开的（如 "123 45"）不算，
 # 因为 \d{5,} 要求这几位数字彼此紧邻。
@@ -229,6 +249,14 @@ class MessageRecall(Star):
         # 免撤名单同样缓存，命中率低但每条消息都要查，没必要反复解析文本
         self._skip_raw: Any = None
         self._skip_set: frozenset[str] = frozenset()
+        # 本地记录的群成员：官方成员列表是内邀接口，拿不到时用这份兜底。
+        # 存 AstrBot 的 KV 里，插件目录保持干净；首次用到时异步加载。
+        self._seen: dict[str, dict[str, Any]] = {}
+        self._seen_loaded = False
+        self._seen_dirty = False
+        self._seen_flushed = time.monotonic()
+        self._last_bot: Any = None
+        self._register_web_api(context)
         # 老版本有独立的「提示艾特人」开关，现在并入「全局提示」：提示开着就艾特。
         # 这里只清内存里的残留键，不主动写盘，等下次保存时自然从文件里消失。
         if "notify_at" in self.config:
@@ -279,6 +307,286 @@ class MessageRecall(Star):
 
     def _active_types(self) -> list[str]:
         return [key for key in TYPE_KEYS if self._on(key)]
+
+    # ------------------------------------------------------------------
+    # 免撤名单：本地成员记录 + 可视化视图
+    # ------------------------------------------------------------------
+
+    def _register_web_api(self, context: Context) -> None:
+        """注册「免撤名单」页面的后端接口；旧版 AstrBot 没有该能力时静默跳过。"""
+        register = getattr(context, "register_web_api", None)
+        if not callable(register) or json_response is None or request is None:
+            return
+        routes = (
+            (f"/{PLUGIN_NAME}/members", self.api_members, ["GET"], "群成员列表"),
+            (
+                f"/{PLUGIN_NAME}/members/save",
+                self.api_save_members,
+                ["POST"],
+                "保存免撤名单",
+            ),
+        )
+        for route, handler, methods, desc in routes:
+            try:
+                register(route, handler, methods, desc)
+            except Exception as exc:  # pragma: no cover - 取决于宿主版本
+                logger.debug(f"[kw_recall] 注册视图接口失败（{route}）：{exc}")
+
+    async def _ensure_seen(self) -> None:
+        """首次用到时把上次记录的成员从 KV 读回来；失败就当作空。"""
+        if self._seen_loaded:
+            return
+        self._seen_loaded = True
+        try:
+            data = await self.get_kv_data(SEEN_KV_KEY, {})
+        except Exception as exc:
+            logger.debug(f"[kw_recall] 成员记录读取失败：{exc}")
+            return
+        if not isinstance(data, dict):
+            return
+        for gid, item in data.items():
+            if not isinstance(item, dict):
+                continue
+            members = item.get("members")
+            if not isinstance(members, dict):
+                continue
+            self._seen[str(gid)] = {
+                "name": str(item.get("name") or ""),
+                "members": {
+                    str(oid): {
+                        "name": str(val.get("name") or "")
+                        if isinstance(val, dict)
+                        else "",
+                        "role": str(val.get("role") or "")
+                        if isinstance(val, dict)
+                        else "",
+                        "ts": float(val.get("ts") or 0)
+                        if isinstance(val, dict)
+                        else 0.0,
+                    }
+                    for oid, val in members.items()
+                },
+            }
+        self._seen_dirty = False
+
+    def _remember_member(self, event: AstrMessageEvent) -> None:
+        """把发言者记进本地成员表，官方接口不可用时用这份名单兜底。"""
+        try:
+            gid = str(event.get_group_id() or "")
+        except Exception:
+            return
+        if not gid:
+            return
+        sender_ids = self._sender_ids(event)
+        if not sender_ids:
+            return
+        openid = sender_ids[0]
+
+        group = self._seen.get(gid)
+        if group is None:
+            if len(self._seen) >= MAX_SEEN_GROUPS:
+                # 群太多时丢掉最久没动静的那个，避免文件无限膨胀
+                oldest = min(
+                    self._seen,
+                    key=lambda key: max(
+                        (m["ts"] for m in self._seen[key]["members"].values()),
+                        default=0.0,
+                    ),
+                )
+                self._seen.pop(oldest, None)
+            group = {"name": "", "members": {}}
+            self._seen[gid] = group
+
+        members = group["members"]
+        if openid not in members and len(members) >= MAX_SEEN_PER_GROUP:
+            return
+
+        name = ""
+        getter = getattr(event, "get_sender_name", None)
+        if callable(getter):
+            try:
+                name = str(getter() or "")[:32]
+            except Exception:
+                name = ""
+        role = ""
+        raw = getattr(event.message_obj, "raw_message", None)
+        author = getattr(raw, "author", None)
+        if author is not None:
+            role = str(getattr(author, "member_role", "") or "")
+
+        members[openid] = {"name": name, "role": role, "ts": time.time()}
+        self._seen_dirty = True
+        if time.monotonic() - self._seen_flushed >= SEEN_FLUSH_INTERVAL:
+            self._seen_flushed = time.monotonic()
+            try:
+                asyncio.get_running_loop().create_task(self._flush_seen())
+            except RuntimeError:  # pragma: no cover - 无事件循环时直接跳过
+                pass
+
+    async def _flush_seen(self) -> None:
+        if not self._seen_dirty:
+            return
+        self._seen_dirty = False
+        try:
+            await self.put_kv_data(SEEN_KV_KEY, self._seen)
+        except Exception as exc:
+            self._seen_dirty = True
+            logger.debug(f"[kw_recall] 成员记录写入失败：{exc}")
+
+    async def terminate(self) -> None:
+        """插件卸载 / 重载时把成员记录存回 KV。"""
+        if not self._seen:
+            return
+        self._seen_dirty = True
+        try:
+            await self._flush_seen()
+        except Exception:  # pragma: no cover - 退出路径不抛错
+            pass
+
+    async def _fetch_remote_members(self, gid: str) -> tuple[list[dict[str, Any]], str]:
+        """调用官方群成员列表接口，返回 (成员, 失败原因)。"""
+        if Route is None:
+            return [], "当前环境缺少 botpy，无法调用官方接口"
+        bot = self._last_bot
+        api = getattr(bot, "api", None) if bot is not None else None
+        # botpy 各版本挂载位置略有差异：新版在 api._http，旧版在 api.http
+        http = getattr(api, "_http", None) or getattr(api, "http", None)
+        if http is None:
+            return [], "还没有收到过群消息，暂时拿不到机器人连接"
+
+        members: list[dict[str, Any]] = []
+        cursor = ""
+        for _ in range(MEMBER_MAX_PAGES):
+            route = Route("GET", "/v2/groups/{group_openid}/members", group_openid=gid)
+            params = {"cursor": cursor} if cursor else {}
+            try:
+                data = await http.request(route, params=params)
+            except Exception as exc:
+                message = str(exc)
+                if OFFICIAL_FORBIDDEN in message:
+                    return (
+                        [],
+                        "官方成员列表是内邀能力（11253 无权限），先用群里出现过的人",
+                    )
+                return [], f"官方接口调用失败：{message[:80]}"
+            if not isinstance(data, dict):
+                return [], "官方接口没有返回数据"
+            for item in data.get("members") or []:
+                if isinstance(item, dict) and item.get("member_openid"):
+                    members.append(item)
+            cursor = str(data.get("next_cursor") or "")
+            if not cursor:
+                break
+        return members, ""
+
+    def _group_summaries(self) -> list[dict[str, Any]]:
+        groups = [
+            {
+                "id": gid,
+                "name": str(info.get("name") or f"群 {gid[-6:]}"),
+                "count": len(info.get("members") or {}),
+            }
+            for gid, info in self._seen.items()
+        ]
+        groups.sort(key=lambda item: -item["count"])
+        return groups
+
+    async def _members_payload(self, gid: str, remote: bool) -> dict[str, Any]:
+        """组装页面数据：不带 group 时返回群列表，带了就返回该群成员。"""
+        await self._ensure_seen()
+        selected = sorted(self._skip_ids())
+        if not gid:
+            return {
+                "groups": self._group_summaries(),
+                "selected": selected,
+                "version": PLUGIN_VERSION,
+            }
+
+        local = (self._seen.get(gid) or {}).get("members") or {}
+        merged: dict[str, dict[str, Any]] = {
+            oid.lower(): {
+                "openid": oid,
+                "name": str(info.get("name") or ""),
+                "role": str(info.get("role") or ""),
+                "source": "local",
+                "seen": True,
+            }
+            for oid, info in local.items()
+        }
+
+        source = "local"
+        notice = ""
+        if remote:
+            remote_members, reason = await self._fetch_remote_members(gid)
+            if remote_members:
+                source = "remote"
+                for item in remote_members:
+                    openid = str(item.get("member_openid") or "")
+                    if not openid:
+                        continue
+                    entry = merged.get(openid.lower())
+                    if entry is None:
+                        entry = {
+                            "openid": openid,
+                            "name": "",
+                            "role": "",
+                            "source": "remote",
+                            "seen": False,
+                        }
+                        merged[openid.lower()] = entry
+                    entry["name"] = str(item.get("username") or entry["name"])
+                    entry["role"] = str(item.get("member_role") or entry["role"])
+                    entry["source"] = "remote"
+            else:
+                notice = reason
+
+        def sort_key(item: dict[str, Any]) -> tuple[int, str]:
+            role = item.get("role") or ""
+            rank = 0 if role == "owner" else 1 if role == "admin" else 2
+            return rank, (item.get("name") or item.get("openid") or "").lower()
+
+        members = sorted(merged.values(), key=sort_key)
+        for item in members:
+            item["selected"] = str(item["openid"]).lower() in selected
+
+        return {
+            "group": gid,
+            "group_name": str((self._seen.get(gid) or {}).get("name") or ""),
+            "members": members,
+            "selected": selected,
+            "source": source,
+            "notice": notice,
+        }
+
+    async def api_members(self):
+        """GET：群列表或某个群的成员（remote=1 时顺带调官方接口）。"""
+        gid = str(request.query.get("group", "") or "")[:128]
+        remote = str(request.query.get("remote", "") or "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        return json_response(await self._members_payload(gid, remote))
+
+    async def api_save_members(self):
+        """POST：把页面勾选结果写回配置项 skip_ids。"""
+        payload = await request.json(default={})
+        ids = payload.get("ids") if isinstance(payload, dict) else None
+        if not isinstance(ids, list):
+            return error_response("ids 必须是数组", status_code=400)
+        saved = self._apply_skip_ids(ids)
+        return json_response({"saved": True, "count": len(saved), "ids": sorted(saved)})
+
+    def _apply_skip_ids(self, ids: list[Any]) -> frozenset[str]:
+        clean = _parse_ids([str(item) for item in ids])
+        self.config["skip_ids"] = "\n".join(sorted(clean))
+        saver = getattr(self.config, "save_config", None)
+        if callable(saver):
+            try:
+                saver()
+            except Exception as exc:
+                logger.warning(f"[kw_recall] 免撤名单保存失败：{exc}")
+        return clean
 
     # ------------------------------------------------------------------
     # 匹配
@@ -572,6 +880,11 @@ class MessageRecall(Star):
     @filter.platform_adapter_type(QQ_OFFICIAL_TYPES)
     async def on_group_message(self, event: AstrMessageEvent):
         """群消息入口：五类规则命中就撤回。"""
+        # 记录发言者，供「免撤名单」页面展示；顺手留住 bot 供页面调成员接口
+        self._last_bot = getattr(event, "bot", None)
+        await self._ensure_seen()
+        self._remember_member(event)
+
         # 群主与管理员的消息本来就撤不了，也不该撤。放在最前面直接跳过：
         # 否则管理员发一张图，仍会下载并解码一遍二维码，纯属白烧 CPU。
         if self._is_group_admin(event):
