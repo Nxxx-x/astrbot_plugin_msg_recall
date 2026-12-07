@@ -37,7 +37,7 @@ QQ_OFFICIAL_TYPES = (
     | filter.PlatformAdapterType.QQOFFICIAL_WEBHOOK
 )
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 
 
 MAX_KEYWORDS = 200
@@ -78,6 +78,8 @@ DEFAULT_ENABLED = {
     "qrcode": True,
     "emoji": True,
 }
+# 「撤回一切」模式下统一用这一句，不占用五类规则的提示文案
+RECALL_ALL_REPLY = "已撤回"
 
 # QQ 官机的原生表情（含超级表情、收藏的表情包）不以 Unicode 字符下发，
 # 适配器会把 <faceType=4,...> 转成 [表情:描述] 或 [表情]。这类属于 QQ 自带
@@ -221,6 +223,9 @@ class MessageRecall(Star):
 
     def _notify(self) -> bool:
         return bool(self.config.get("notify", True))
+
+    def _recall_all(self) -> bool:
+        return bool(self.config.get("recall_all", False))
 
     def _on(self, key: str) -> bool:
         raw = self._group(key).get("enabled", DEFAULT_ENABLED.get(key, True))
@@ -460,6 +465,16 @@ class MessageRecall(Star):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _is_self(event: AstrMessageEvent) -> bool:
+        """判断是不是机器人自己发的消息。拿不到自身 ID 时一律当别人处理。"""
+        try:
+            self_id = str(event.get_self_id() or "")
+            sender_id = str(event.get_sender_id() or "")
+        except Exception:
+            return False
+        return bool(self_id) and self_id == sender_id
+
+    @staticmethod
     def _is_group_admin(event: AstrMessageEvent) -> bool:
         """群主 / 管理员发的消息不撤，避免得罪人和无权限报错。"""
         raw = getattr(event.message_obj, "raw_message", None)
@@ -498,7 +513,17 @@ class MessageRecall(Star):
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     @filter.platform_adapter_type(QQ_OFFICIAL_TYPES)
     async def on_group_message(self, event: AstrMessageEvent):
-        """群消息入口：五类规则命中就撤回。"""
+        """群消息入口：先看「撤回一切」，再按五类规则命中撤回。"""
+        # 「撤回一切」优先级最高：不匹配文本、不解码图片，别人的消息进来就撤。
+        # 机器人自己的消息不回撤，免得跟自己的发言打架。
+        if self._recall_all():
+            if self._is_self(event):
+                return
+            result = await self._recall_all_messages(event)
+            if result is not None:
+                yield result
+            return
+
         # 群主与管理员的消息本来就撤不了，也不该撤。放在最前面直接跳过：
         # 否则管理员发一张图，仍会下载并解码一遍二维码，纯属白烧 CPU。
         if self._is_group_admin(event):
@@ -524,28 +549,50 @@ class MessageRecall(Star):
         message_id = getattr(event.message_obj, "message_id", "")
         if not message_id:
             return
-
-        try:
-            await self._recall_group_message(event, message_id)
-        except Exception as exc:  # 撤回失败不影响后续消息处理
-            detail = str(exc)
-            if RECALL_EXPIRED in detail or RECALL_FORBIDDEN in detail:
-                logger.debug(f"[kw_recall] 未能撤回（{reason}）：{detail[:120]}")
-            else:
-                logger.warning(f"[kw_recall] 撤回失败（{reason}）：{detail[:200]}")
+        if not await self._try_recall(event, message_id, reason):
             return
 
         logger.info(f"[kw_recall] 已撤回消息，原因：{reason}")
 
         reply_text = self._reply(hit_type)
         if self._notify() and reply_text:
-            sender_id = event.get_sender_id()
-            # 提示开着就一定艾特；真拿不到发送者 ID 时才退回纯文本。
-            if sender_id:
-                # 官机会把 At 转成 <qqbot-at-user id="openid" /> 内联进文本，
-                # openid 正好就是发送者 ID。
-                yield event.chain_result(
-                    [Comp.At(qq=sender_id), Comp.Plain(f" {reply_text}")]
-                )
+            yield self._reply_result(event, reply_text)
+
+    async def _recall_all_messages(self, event: AstrMessageEvent):
+        """「撤回一切」：撤回当前消息，返回要发的提示（不提示则返回 None）。"""
+        message_id = getattr(event.message_obj, "message_id", "")
+        if not message_id:
+            return None
+        if not await self._try_recall(event, message_id, "撤回一切"):
+            return None
+        logger.info("[kw_recall] 已撤回消息，原因：撤回一切")
+        if not self._notify() or not RECALL_ALL_REPLY:
+            return None
+        return self._reply_result(event, RECALL_ALL_REPLY)
+
+    async def _try_recall(
+        self, event: AstrMessageEvent, message_id: str, reason: str
+    ) -> bool:
+        """撤回单条消息，失败只记日志并返回 False，不打断后续处理。"""
+        try:
+            await self._recall_group_message(event, message_id)
+        except Exception as exc:
+            detail = str(exc)
+            if RECALL_EXPIRED in detail or RECALL_FORBIDDEN in detail:
+                logger.debug(f"[kw_recall] 未能撤回（{reason}）：{detail[:120]}")
             else:
-                yield event.plain_result(reply_text)
+                logger.warning(f"[kw_recall] 撤回失败（{reason}）：{detail[:200]}")
+            return False
+        return True
+
+    @staticmethod
+    def _reply_result(event: AstrMessageEvent, text: str):
+        """提示开着就一定艾特；拿不到发送者 ID 时才退回纯文本。
+
+        官机会把 At 转成 <qqbot-at-user id="openid" /> 内联进文本，
+        openid 正好就是发送者 ID。
+        """
+        sender_id = event.get_sender_id()
+        if sender_id:
+            return event.chain_result([Comp.At(qq=sender_id), Comp.Plain(f" {text}")])
+        return event.plain_result(text)
